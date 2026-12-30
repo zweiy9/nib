@@ -1,0 +1,45 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Build unsigned iOS IPA
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: nib_client
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Show versions
+        run: |
+          flutter --version
+          xcodebuild -version
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build unsigned iOS Release
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf Payload ../Nib-unsigned.ipa
+          mkdir -p Payload
+          cp -a build/ios/iphoneos/Runner.app Payload/
+          zip -ry9 ../Nib-unsigned.ipa Payload
+          ls -lh ../Nib-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Nib-unsigned-ipa
+          path: Nib-unsigned.ipa
+          if-no-files-found: error
