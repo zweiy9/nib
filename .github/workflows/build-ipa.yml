@@ -74,7 +74,7 @@ jobs:
     name: Build unsigned iOS IPA (${{ needs.check-upstream.outputs.tag }})
     needs: check-upstream
     if: needs.check-upstream.outputs.should_build == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Checkout upstream source
         env:
