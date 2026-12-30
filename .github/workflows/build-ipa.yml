@@ -1,17 +1,88 @@
 name: Build Unsigned iOS IPA
 
 on:
+  schedule:
+    # Check upstream vicajilau/nib every 6 hours (00:15, 06:15, 12:15, 18:15 UTC)
+    - cron: '15 */6 * * *'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (leave empty for latest release)'
+        required: false
+        default: ''
+        type: string
+      force:
+        description: 'Rebuild even if this release already exists'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: false
 
 jobs:
-  build-ipa:
-    name: Build unsigned iOS IPA
-    runs-on: macos-latest
-    defaults:
-      run:
-        working-directory: nib_client
+  check-upstream:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      tag: ${{ steps.check.outputs.tag }}
+      release_url: ${{ steps.check.outputs.release_url }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Check latest upstream release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          UPSTREAM="vicajilau/nib"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            RELEASE_URL="https://github.com/$UPSTREAM/releases/tag/$TAG"
+          else
+            TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq '.tag_name')
+            RELEASE_URL=$(gh api "repos/$UPSTREAM/releases/latest" --jq '.html_url')
+          fi
+
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "::error::Failed to resolve upstream release tag"
+            exit 1
+          fi
+
+          echo "Upstream tag: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
+
+          ASSET_NAME="Nib-${TAG}-unsigned.ipa"
+          HAS_ASSET=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq "[.assets[].name] | index(\"$ASSET_NAME\") != null" 2>/dev/null || echo "false")
+
+          if [ "$HAS_ASSET" = "true" ] && [ "$INPUT_FORCE" != "true" ]; then
+            echo "Release $TAG already contains $ASSET_NAME; skipping macOS build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building $ASSET_NAME for $TAG."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-ipa:
+    name: Build unsigned iOS IPA (${{ needs.check-upstream.outputs.tag }})
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout upstream source
+        env:
+          TAG: ${{ needs.check-upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TAG" https://github.com/vicajilau/nib.git upstream
+          git -C upstream rev-parse --short HEAD
 
       - name: Install Flutter
         uses: subosito/flutter-action@v2
@@ -23,23 +94,60 @@ jobs:
           flutter --version
           xcodebuild -version
 
-      - name: Install dependencies
-        run: flutter pub get
-
-      - name: Build unsigned iOS Release
-        run: flutter build ios --release --no-codesign
+      - name: Install dependencies and build unsigned iOS Release
+        working-directory: upstream/nib_client
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build ios --release --no-codesign
 
       - name: Package unsigned IPA
+        working-directory: upstream/nib_client
+        env:
+          TAG: ${{ needs.check-upstream.outputs.tag }}
         run: |
-          rm -rf Payload ../Nib-unsigned.ipa
+          set -euo pipefail
+          ASSET="Nib-${TAG}-unsigned.ipa"
+          rm -rf Payload "../../$ASSET"
           mkdir -p Payload
           cp -a build/ios/iphoneos/Runner.app Payload/
-          zip -ry9 ../Nib-unsigned.ipa Payload
-          ls -lh ../Nib-unsigned.ipa
+          zip -ry9 "../../$ASSET" Payload
+          ls -lh "../../$ASSET"
+          LISTING=$(unzip -l "../../$ASSET")
+          echo "$LISTING" | grep -F "Payload/Runner.app/Runner" >/dev/null
+          echo "$LISTING" | grep -F "Payload/Runner.app/Info.plist" >/dev/null
+          echo "$LISTING" | grep -F "Payload/Runner.app/Frameworks/Flutter.framework/" >/dev/null
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v7
         with:
-          name: Nib-unsigned-ipa
-          path: Nib-unsigned.ipa
+          name: Nib-${{ needs.check-upstream.outputs.tag }}-unsigned-ipa
+          path: Nib-${{ needs.check-upstream.outputs.tag }}-unsigned.ipa
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-upstream.outputs.tag }}
+          UPSTREAM_URL: ${{ needs.check-upstream.outputs.release_url }}
+        run: |
+          set -euo pipefail
+          ASSET="Nib-${TAG}-unsigned.ipa"
+          SHA256=$(shasum -a 256 "$ASSET" | awk '{print $1}')
+          NOTES=$(cat <<EOF
+          Unsigned Release iOS/iPadOS IPA built automatically from upstream [vicajilau/nib ${TAG}](${UPSTREAM_URL}).
+
+          - **SHA-256**: \`${SHA256}\`
+          - **Install**: Sign and install with SideStore, AltStore, Sideloadly, or TrollStore (iOS 15+).
+          EOF
+          )
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$ASSET" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target main \
+              --title "Nib ${TAG} (Unsigned iOS IPA)" \
+              --notes "$NOTES"
+          fi
